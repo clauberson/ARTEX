@@ -1,0 +1,102 @@
+name: Sync Upstream
+
+'on':
+  schedule:
+    - cron: '17 3,9,15,21 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate without updating main
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: [.github/workflows/sync-upstream.yml]
+
+permissions:
+  contents: read
+concurrency:
+  group: artex-sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'clauberson/ARTEX' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Validate Git objects and synchronize without checkout
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          log() { printf '%s\n' "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[bot]'
+          export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          dir=$(mktemp -d "$RUNNER_TEMP/sync.XXXXXXXX")
+          cd "$dir"
+          git init --bare -q
+          git config core.hooksPath /dev/null
+          git config fetch.fsckObjects true
+          fork=https://github.com/clauberson/ARTEX.git
+          origin=https://github.com/BaaRai/ARTEX.git
+          branch=refs/heads/main
+          workflow=.github/workflows/sync-upstream.yml
+          # Existing fork automation stays separate from upstream automation.
+          protected=(README.md .github/workflows .github/scripts)
+          exclusions=(':(exclude)README.md' ':(exclude).github/workflows' ':(exclude).github/scripts')
+          git fetch --no-tags --no-recurse-submodules "$fork" "$branch:refs/sync/fork"
+          git fetch --no-tags --no-recurse-submodules "$origin" "$branch:refs/sync/origin"
+          local=$(git rev-parse refs/sync/fork)
+          upstream=$(git rev-parse refs/sync/origin)
+          log "Fork: $local | Upstream: $upstream"
+          git diff-tree -r --quiet "$GITHUB_SHA" "$local" -- "$workflow" || fail 'Workflow changed while queued'
+          base=$(git merge-base --all "$local" "$upstream")
+          [[ $base =~ ^[0-9a-f]{40}$ ]] || fail 'Ambiguous merge base'
+          git merge-base --is-ancestor ffca91ccf2c2cb0382546226de43335e00419d06 "$upstream" || fail 'Unexpected upstream history'
+          git diff-tree -r --quiet --no-renames "$base" "$local" -- . "${exclusions[@]}" || fail 'Unexpected fork changes'
+          git diff-tree -r --quiet --no-renames ae9fae6426186b3d19247e3af2aad4f54c67a67c "$local" -- .github/scripts .github/workflows ":(exclude)$workflow" || fail 'Fork automation changed; review required'
+          [[ -z $(git ls-tree "$upstream" -- "$workflow") ]] || fail 'Upstream workflow name collision'
+          for path in README.md "$workflow"; do
+            [[ $(git ls-tree "$local" -- "$path") == "100644 blob "* ]] || fail 'Missing or invalid protected file'
+          done
+          log "README.md: $(git rev-parse "$local:README.md") | Workflow: $(git rev-parse "$local:$workflow")"
+          count=$(git rev-list --count "$local..$upstream")
+          log "Pending upstream commits: $count"
+          if [[ $count == 0 ]]; then
+            log 'Already synchronized. No push.'
+            exit 0
+          fi
+          git diff-tree -r --quiet "$base" "$upstream" -- .github/workflows .github/scripts || echo '::warning::Upstream automation changes are excluded and require separate review'
+          git read-tree "$upstream"
+          git ls-files -z -- "${protected[@]}" | while IFS= read -r -d '' file; do
+            printf '0 %040d\t%s\0' 0 "$file"
+          done | git update-index -z --index-info
+          git ls-tree -r -z "$local" -- "${protected[@]}" | git update-index -z --index-info
+          tree=$(git write-tree)
+          git diff-tree -r --quiet --no-renames "$upstream" "$tree" -- . "${exclusions[@]}" || fail 'Candidate differs from upstream'
+          git diff-tree -r --quiet --no-renames "$local" "$tree" -- "${protected[@]}" || fail 'Protected files changed'
+          candidate=$(git commit-tree "$tree" -p "$local" -p "$upstream" -m "Sync BaaRai/ARTEX main at $upstream" -m 'Preserve fork README and automation.')
+          [[ $(git rev-list --parents -n 1 "$candidate") == "$candidate $local $upstream" ]] || fail 'Invalid merge parents'
+          log "Validated merge: $candidate | Tree: $tree"
+          if [[ $DRY_RUN == true ]]; then
+            log 'Dry run. No push.'
+            exit 0
+          fi
+          [[ $DRY_RUN == false ]] || fail 'Invalid mode'
+          [[ $(git ls-remote --exit-code "$fork" "$branch") == "$local"$'\t'"$branch" ]] || fail 'Fork moved during validation'
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$fork.extraHeader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push "$fork" "$candidate:$branch"
+          [[ $(git ls-remote --exit-code "$fork" "$branch") == "$candidate"$'\t'"$branch" ]] || fail 'Remote verification failed'
+          log "Published $candidate with $count upstream commits."
+      - name: Report failure
+        if: failure()
+        run: echo '::error::ARTEX synchronization failed. Check the run log before retrying.'
