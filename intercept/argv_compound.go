@@ -2357,6 +2357,8 @@ type wrapperSpec struct {
 	stopLong     map[string]bool // --flag indicating a non-executing mode (skip unwrapping)
 	allowBareMin bool            // treat bare "-" as a no-arg option
 	allowNumFlag bool            // treat -<digits> as a no-arg option (nice -10)
+	noOptions    bool            // takes no options: the first argument is positional, even dash-led
+	stopExact    map[string]bool // with noOptions, exact first arguments that run nothing (gosu -h, -v)
 	skipAssigns  bool            // skip NAME=VALUE tokens after options (env, sudo)
 	posBeforeCmd int             // required positional arguments before the wrapped command
 }
@@ -2367,6 +2369,21 @@ func strSet(names ...string) map[string]bool {
 		m[n] = true
 	}
 	return m
+}
+
+// isFaketimeRelativeTimestamp reports whether tok is a faketime relative
+// offset that starts with a dash: -1, -2d, or a fractional offset with no
+// leading zero such as -.5. libfaketime parses the offset with strtod, so
+// -.5 is the same number as -0.5. Such a token is the timestamp positional,
+// not an option cluster.
+func isFaketimeRelativeTimestamp(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' {
+		return false
+	}
+	if tok[1] >= '0' && tok[1] <= '9' {
+		return true
+	}
+	return len(tok) >= 3 && tok[1] == '.' && tok[2] >= '0' && tok[2] <= '9'
 }
 
 var wrapperSpecs = map[string]wrapperSpec{
@@ -2691,6 +2708,90 @@ var wrapperSpecs = map[string]wrapperSpec{
 		shortArg:   "uUemdopfcrslt/nbCL",
 		stopShort:  "h",
 	},
+	// xvfb-run runs the rest of its argv in a virtual X server.
+	"xvfb-run": {
+		shortNoArg: "al",
+		shortArg:   "efnpsw",
+		stopShort:  "h",
+		longNoArg:  strSet("auto-servernum", "listen-tcp"),
+		longArg: strSet("error-file", "auth-file", "server-num",
+			"xauth-protocol", "server-args", "wait"),
+	},
+	// dbus-run-session runs the rest of its argv with a private
+	// session bus.
+	"dbus-run-session": {
+		longArg: strSet("dbus-daemon", "config-file"),
+	},
+	// eatmydata runs the rest of its argv with fsync disabled; it
+	// takes no options of its own.
+	"eatmydata": {},
+	// chronic (moreutils) runs the rest of its argv and only shows
+	// the output when the command fails.
+	"chronic": {
+		shortNoArg: "ve",
+		stopShort:  "h",
+	},
+	// faketime runs the command after its timestamp positional under
+	// a faked clock. -f selects the advanced timestamp format and -m
+	// the multithreaded library; neither takes a value, so the next
+	// word is still the timestamp.
+	"faketime": {
+		shortNoArg:   "fmx",
+		longNoArg:    strSet("exclude-monotonic", "freeze", "disable-shm"),
+		longArg:      strSet("date-prog"),
+		posBeforeCmd: 1, // TIMESTAMP
+	},
+	// gosu and su-exec drop to the user (and group) named by their
+	// user-spec positional and exec the command after it. Neither
+	// parses options: the user-spec is the first argument however
+	// it is spelled, so a dash-led numeric spec such as -0 is uid
+	// 0, not an option. gosu alone answers an exact leading -h,
+	// -? or --help by printing usage, and -v or --version by
+	// printing its version, running nothing either way.
+	"gosu": {
+		noOptions:    true,
+		stopExact:    strSet("-h", "-?", "--help", "-v", "--version"),
+		posBeforeCmd: 1, // user-spec
+	},
+	"su-exec": {
+		noOptions:    true,
+		posBeforeCmd: 1, // user-spec
+	},
+	// The daemontools chain utilities run the rest of their argv
+	// after changing the process state, the counterparts of the
+	// chpst modes above: setuidgid and envuidgid take an account
+	// positional, envdir a directory positional, softlimit only
+	// limit options, setlock a lock file positional after its
+	// mode flags, and pgrphack nothing at all. setuidgid and
+	// envuidgid parse no options either: the account is the first
+	// argument however it is spelled, and pgrphack runs its first
+	// argument as the command.
+	"setuidgid": {
+		noOptions:    true,
+		posBeforeCmd: 1, // account
+	},
+	"envuidgid": {
+		noOptions:    true,
+		posBeforeCmd: 1, // account
+	},
+	"envdir": {
+		// envdir takes its directory from its first argument
+		// and parses no options, so a directory named -- or
+		// -x is still the directory and the next word is the
+		// command.
+		noOptions:    true,
+		posBeforeCmd: 1, // directory
+	},
+	"softlimit": {
+		shortArg: "acdflmoprst",
+	},
+	"setlock": {
+		shortNoArg:   "nNxX",
+		posBeforeCmd: 1, // lock file
+	},
+	"pgrphack": {
+		noOptions: true,
+	},
 }
 
 // runconContextOption resolves a runcon long-option name to the
@@ -2730,6 +2831,22 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 	spec, ok := wrapperSpecs[prog]
 	if !ok {
 		return nil, false
+	}
+	if spec.noOptions {
+		// The wrapper parses no options, so its positional
+		// arguments come first however they are spelled: a
+		// leading -- is the positional itself, not an option
+		// terminator, and a dash-led word is not an option.
+		// Only an exact stopExact first argument (gosu -h or
+		// -v) runs nothing; every other first argument is
+		// positional.
+		if len(args) > 0 && args[0].Literal && spec.stopExact[args[0].Value] {
+			return nil, false
+		}
+		if len(args) <= spec.posBeforeCmd {
+			return nil, false
+		}
+		return [][]callWord{args[spec.posBeforeCmd:]}, false
 	}
 	seenIdx := map[int]bool{}
 	// A walk is identified by its start position and, for screen, the
@@ -2851,6 +2968,12 @@ func stripOneWrapperCandidates(prog string, args []callWord) (out [][]callWord, 
 					walk(i+2, remote, selector, contextOpt)
 				}
 				return
+			}
+
+			// A faketime relative timestamp (-1, -2d, -.5) is the
+			// positional, not an option cluster.
+			if prog == "faketime" && isFaketimeRelativeTimestamp(tok) {
+				break
 			}
 
 			if prog == "screen" {

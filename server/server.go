@@ -221,6 +221,7 @@ type Server struct {
 	provCacheMu   sync.Mutex
 	provByProfile map[int64]*provEntry
 	provCacheGen  uint64
+	llmLimits     llmpool.ProfileLimits // shared by old and new clients across profile reloads
 
 	// llmHealth is the process-wide circuit-breaker state for LLM failover (failover pool).
 	// It deliberately lives OUTSIDE the provider caches: rebuilding the chain
@@ -300,6 +301,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		})
 	}
 	s.llmHealth, s.llmHealthSync = newLLMHealthRegistry(ctx, m.pg)
+	rawMaxInFlight := os.Getenv("ARTEX_LLM_MAX_IN_FLIGHT_PER_PROFILE")
+	maxInFlight, ok := parseProfileMaxInFlight(rawMaxInFlight)
+	if !ok {
+		log.Printf("[llm] ignoring invalid ARTEX_LLM_MAX_IN_FLIGHT_PER_PROFILE=%q (expected 0/off or 1-%d); defaulting to unlimited",
+			strings.TrimSpace(rawMaxInFlight), llmpool.MaxProfileInFlight)
+	}
+	s.llmLimits = llmpool.NewProfileLimits(maxInFlight)
 	for _, o := range opts {
 		o(s)
 	}
@@ -793,60 +801,31 @@ func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
 	return cfg, true
 }
 
-// prepareLegacyLLMProfile merges settings omitted by the legacy API without persisting them.
-func (s *Server) prepareLegacyLLMProfile(cfg agent.Config) (*db.LLMProfile, error) {
-	// cfg.Provider() already returns one of the three valid format strings
-	// (anthropic / openai / openai-responses), matching the DB CHECK constraint.
-	format := cfg.Provider()
-	var id int64
-	// This legacy endpoint's request body carries no failover/streaming/output-cap params, so the values already stored in the DB are passed back untouched —
-	// otherwise every save would silently reset the profile's priority, pool_exclude, streaming and output caps
-	// (max_tokens / max_tokens_field) to zero values.
-	var priority int
-	var poolExclude bool
-	streaming := true // legacy DBs / new saves default to streaming
-	var maxTokens int
-	var maxTokensField string
-	var extraBody string
-	var sessionHeaderKey string
-	var userAgent string
-	var affinityOptions llmpolicy.Options
-	var retry db.RetryOverride
-	clearCustomHeaders := format != "bedrock-gateway"
-	profs, err := s.m.pg.ListProfiles()
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range profs {
-		if p.Name == "default" {
-			// A header saved for one gateway must not follow the legacy
-			// endpoint's default profile to another destination or egress
-			// proxy.
-			if !sameLLMRoute(format, cfg.BaseURL, cfg.Proxy, p.Format, p.BaseURL, p.Proxy) {
-				clearCustomHeaders = true
-			} else {
-				extraBody = p.ExtraBody
-			}
-			id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
-			maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
-			sessionHeaderKey = p.SessionHeaderKey
-			userAgent = p.UserAgent
-			affinityOptions = p.Options
-			retry = p.Retry
-			break
-		}
-	}
-	if cfg.MaxTokensField != "" {
-		maxTokensField = cfg.MaxTokensField
-	}
-	return &db.LLMProfile{
-		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
+// prepareLegacyLLMProfile preserves settings the legacy form cannot express.
+// Leave omitted secrets blank so SaveProfile keeps only the current row's
+// credentials, even when another save has rotated them during validation.
+func prepareLegacyLLMProfile(cfg agent.Config, stored *db.LLMProfile, sameRoute bool) *db.LLMProfile {
+	p := &db.LLMProfile{
+		Name: "default", Format: cfg.Provider(), Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
-		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
-		MaxTokens: maxTokens, MaxTokensField: maxTokensField, KeepRequestTimeout: true, ExtraBody: extraBody, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent, Options: affinityOptions,
-		Retry: retry, CustomHeaders: cfg.CustomHeaders, ClearCustomHeaders: clearCustomHeaders,
-	}, nil
+		Streaming: true, KeepRequestTimeout: true, RequireKeyOnRouteChange: true, MaxTokensField: cfg.MaxTokensField,
+		CustomHeaders: cfg.CustomHeaders, ClearCustomHeaders: cfg.Format != agent.FormatBedrockGateway || !sameRoute,
+	}
+	if stored != nil {
+		p.ID, p.Priority, p.PoolExclude, p.Streaming = stored.ID, stored.Priority, stored.PoolExclude, stored.Streaming
+		p.MaxTokens = stored.MaxTokens
+		if p.MaxTokensField == "" {
+			p.MaxTokensField = stored.MaxTokensField
+		}
+		p.SessionHeaderKey, p.UserAgent, p.Options, p.Retry = stored.SessionHeaderKey, stored.UserAgent, stored.Options, stored.Retry
+		if sameRoute {
+			// SQL compares the stored URL exactly. Preserve its spelling when
+			// ConfigFrom normalizes equivalent endpoints (e.g. Ollama's /v1).
+			p.BaseURL, p.ExtraBody = stored.BaseURL, stored.ExtraBody
+		}
+	}
+	return p
 }
 
 func (s *Server) currentLLMConfig() (agent.Config, bool) {
@@ -970,6 +949,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		}
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).WithFormat(cfg.Format)
 		prov = bindSideProvider(prov, cfg, 0, profName)
+		// Wait outside both recorders so a cancelled waiter never starts a call.
+		prov = s.llmLimits.Wrap(0, prov)
 		direct = prov
 	}
 	// No global planner/worker pair: every task runs on its own task-routed pair
@@ -1176,7 +1157,26 @@ func (s *Server) prepareProfileProvider(p *db.LLMProfile, cfg agent.Config) *pro
 	}
 	prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).WithFormat(cfg.Format)
 	prov = bindSideProvider(prov, cfg, p.ID, p.Name)
+	// Wait outside both recorders so a cancelled waiter never starts a call.
+	prov = s.llmLimits.Wrap(p.ID, prov)
 	return &provEntry{name: p.Name, prov: prov, cfg: cfg}
+}
+
+// parseProfileMaxInFlight parses ARTEX_LLM_MAX_IN_FLIGHT_PER_PROFILE.
+// Empty, "0", "off", "false", "none", or "unlimited" disables the cap (0, true).
+// Integers 1..MaxProfileInFlight enable a per-process ceiling. Anything else
+// returns (0, false) so startup logs one warning and falls back to unlimited.
+func parseProfileMaxInFlight(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "0", "off", "false", "none", "unlimited":
+		return 0, true
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 1 || n > llmpool.MaxProfileInFlight {
+		return 0, false
+	}
+	return n, true
 }
 
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached
@@ -1389,9 +1389,12 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/exploration/findings/{id}/retests", perm.Authenticated, s.listFindingRetests)
 	s.handle(mux, "GET /api/exploration/findings/retests/active", perm.Authenticated, s.listActiveFindingRetests)
 	s.handle(mux, "POST /api/exploration/findings/{id}/retests", perm.Authenticated, s.startFindingRetest)
+	s.handle(mux, "GET /api/exploration/findings/{id}/poc-bundle", perm.Authenticated, s.getFindingPoCBundle)
+	s.handle(mux, "POST /api/exploration/findings/{id}/verify-replay", perm.Authenticated, s.verifyFindingReplay)
 	s.handle(mux, "PATCH /api/exploration/findings/{id}", perm.Authenticated, s.patchFinding)
 	s.handle(mux, "POST /api/exploration/findings/bulk-status", perm.Authenticated, s.bulkPatchFindingStatus)
 	s.handle(mux, "POST /api/exploration/findings/bulk-report-state", perm.Authenticated, s.bulkPatchFindingReportState)
+	s.handle(mux, "POST /api/exploration/findings/bulk-delete", perm.Authenticated, s.bulkDeleteFindings)
 	s.handle(mux, "DELETE /api/exploration/findings/{id}", perm.Authenticated, s.deleteFinding)
 	s.handle(mux, "GET /api/exploration/intents", perm.Authenticated, s.intents)
 	s.handle(mux, "GET /api/exploration/graph", perm.Authenticated, s.explorationGraph)
@@ -2067,7 +2070,7 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// setLLM configures the LLM at runtime. A blank api_key keeps the existing key.
+// setLLM configures the LLM at runtime. A blank api_key keeps the existing key on its saved route.
 func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Provider        string  `json:"provider"`
@@ -2103,18 +2106,41 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.ContextWindowK = k
 	}
-	// A rotated token at the same gateway still uses that gateway's saved
-	// headers. Neither secret follows a changed endpoint or egress proxy.
-	s.cfgMu.Lock()
-	if sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, s.llmCfg.Provider(), s.llmCfg.BaseURL, s.llmCfg.Proxy) {
-		if cfg.APIKey == "" && cfg.NeedsAPIKey() {
-			cfg.APIKey = s.llmCfg.APIKey
-		}
-		if cfg.CustomHeaders == "" && cfg.Format == agent.FormatBedrockGateway {
-			cfg.CustomHeaders = s.llmCfg.CustomHeaders
+	// This endpoint always edits the profile named "default", which can
+	// differ from the active provider. Check the submitted key before any
+	// fallback, including for formats where a key is optional.
+	stored, err := s.m.pg.ProfileByName("default")
+	if err != nil {
+		writeErr(w, 500, "load provider settings failed: "+err.Error())
+		return
+	}
+	sameRoute := stored != nil && sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, stored.Format, stored.BaseURL, stored.Proxy)
+	if stored != nil && !sameRoute && stored.APIKey != "" && cfg.APIKey == "" {
+		writeErr(w, 400, db.ErrLLMProfileRouteKeyRequired.Error())
+		return
+	}
+	if stored == nil {
+		// First save can still import the current configuration on its own route.
+		current, _ := s.currentLLMConfig()
+		if sameLLMRoute(req.Provider, req.BaseURL, cfg.Proxy, current.Provider(), current.BaseURL, current.Proxy) {
+			if cfg.APIKey == "" && cfg.NeedsAPIKey() {
+				cfg.APIKey = current.APIKey
+			}
+			if cfg.CustomHeaders == "" && cfg.Format == agent.FormatBedrockGateway {
+				cfg.CustomHeaders = current.CustomHeaders
+			}
 		}
 	}
-	s.cfgMu.Unlock()
+	profile := prepareLegacyLLMProfile(cfg, stored, sameRoute)
+	if sameRoute {
+		// Validate with the saved credentials without passing them back as replacements.
+		if cfg.APIKey == "" {
+			cfg.APIKey = strings.TrimSpace(stored.APIKey)
+		}
+		if cfg.CustomHeaders == "" && cfg.Format == agent.FormatBedrockGateway {
+			cfg.CustomHeaders = stored.CustomHeaders
+		}
+	}
 	// Keyless formats (Ollama) need no key; the others keep/require one.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		writeErr(w, 400, "api_key required")
@@ -2127,17 +2153,16 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	// Validate the settings that will actually be saved, including affinity
 	// overrides that this legacy request cannot express.
-	profile, err := s.prepareLegacyLLMProfile(cfg)
-	if err != nil {
-		writeErr(w, 500, "load provider settings failed: "+err.Error())
-		return
-	}
 	cfg.Options, cfg.SessionHeaderKey = profile.Options, profile.SessionHeaderKey
 	if _, err := cfg.NewProvider(); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
 	id, err := s.m.pg.SaveProfile(profile)
+	if errors.Is(err, db.ErrLLMProfileRouteKeyRequired) {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if err == nil {
 		err = s.m.pg.SetActiveProfile(id)
 	}
@@ -3850,7 +3875,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
 }
 
-// maxBulkFindingStatus caps one bulk status request. The UI acts on a page at a
+// maxBulkFindingStatus caps one bulk findings request. The UI acts on a page at a
 // time, so this is far above a normal selection and still bounds the work.
 const maxBulkFindingStatus = 500
 
@@ -3911,6 +3936,14 @@ func normalizeFindingIDs(ids []int64, capN int) []int64 {
 	return out
 }
 
+func bulkDeleteFindingIDs(raw []int64) ([]int64, error) {
+	ids := normalizeFindingIDs(raw, 0)
+	if len(ids) > maxBulkFindingStatus {
+		return nil, errors.New(fmt.Sprintf("too many finding ids: max %d", maxBulkFindingStatus))
+	}
+	return ids, nil
+}
+
 // bulkPatchFindingReportState sets the same report stage on a batch of findings
 // in one transaction. Same cap/dedupe/per-id result as bulk status, without
 // status-change notifications: report_state is a workflow stage, not a verdict.
@@ -3947,6 +3980,43 @@ func (s *Server) bulkPatchFindingReportState(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	writeJSON(w, 200, map[string]any{"updated": updated, "missing": missing, "results": results})
+}
+
+// bulkDeleteFindings permanently removes a batch of findings in one
+// transaction. Like the single-delete endpoint, deletion does not emit a
+// notification; missing ids are reported per id so they do not hide successful
+// deletions in the same request.
+func (s *Server) bulkDeleteFindings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	ids, err := bulkDeleteFindingIDs(body.IDs)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(ids) == 0 {
+		writeErr(w, 400, "no finding ids")
+		return
+	}
+	results, err := s.m.pg.DeleteFindings(r.Context(), ids)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	deleted, missing := 0, 0
+	for _, res := range results {
+		if res.Found {
+			deleted++
+		} else {
+			missing++
+		}
+	}
+	writeJSON(w, 200, map[string]any{"deleted": deleted, "missing": missing, "results": results})
 }
 
 // deleteFinding removes a finding (findings row + originating exploration node).
